@@ -1,6 +1,7 @@
 from flask import Flask
 from app.config import Config
 from app.db import get_db, close_db
+from app.routes.auth import auth_bp
 
 def create_app(test_config=None):
     app = Flask(__name__)
@@ -12,6 +13,9 @@ def create_app(test_config=None):
 
     # close the database connection after each request
     app.teardown_appcontext(close_db)
+
+    # register blueprints
+    app.register_blueprint(auth_bp, url_prefix="/api/v1/auth")
 
     # check if the server is running
     @app.route("/api/v1/health", methods=["GET"])
