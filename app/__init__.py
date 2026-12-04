@@ -3,6 +3,7 @@ import os
 from flask import Flask
 from app.config import CONFIGS
 from app.db import get_db, close_db
+from app.errors import register_error_handlers
 
 
 def create_app(test_config=None, config_name=None):
@@ -42,6 +43,9 @@ def create_app(test_config=None, config_name=None):
     # Close the database connection when the application
     # context ends.
     app.teardown_appcontext(close_db)
+
+    # Register centralized JSON error handling.
+    register_error_handlers(app)
 
     # Check whether the Flask server is running.
     @app.route("/api/v1/health", methods=["GET"])
