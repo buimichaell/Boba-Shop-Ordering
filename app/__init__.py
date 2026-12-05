@@ -1,6 +1,8 @@
 from flask import Flask
 from app.config import Config
 from app.db import get_db, close_db
+from app.routes.auth import auth_bp
+from app.routes.customizations import customizations_bp
 from app.routes.menu import menu_bp
 from app.routes.orders import orders_bp
 
@@ -34,6 +36,8 @@ def create_app(test_config=None):
             cursor.close()
 
     app.register_blueprint(menu_bp)
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(customizations_bp)
     app.register_blueprint(orders_bp)
     
     return app
