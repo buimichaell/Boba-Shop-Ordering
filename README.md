@@ -2,9 +2,6 @@
 
 A Flask and MySQL backend for customer signup, boba menu browsing, drink customization, ordering, and staff order tracking.
 
-- [Phase 7 documentation](phase-seven.md) covers setup, the API, and backend testing.
-- [Repository sync guide](update.md) explains how to bring the verified code and docs into another repository.
-
 ## Setup
 
 Use Python 3.10 or newer and MySQL 8.4. From the repository root in a Linux or WSL shell, run:
