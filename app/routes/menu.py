@@ -1,3 +1,7 @@
+"""Menu HTTP routes for feature/backend-best-practices.
+
+Shared configuration, errors, database helper and services remain unchanged.
+"""
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -8,35 +12,17 @@ import click
 from flask import Blueprint, abort, current_app, g, jsonify, request, url_for
 from flask_jwt_extended import JWTManager, get_jwt_identity, verify_jwt_in_request
 import mysql.connector
-from werkzeug.exceptions import HTTPException
 
 from app.db import get_db
+from app.errors import APIError, error_response
+from app.services.pricing import to_money
+from app.services.validation import validate_positive_integer
 
 menu_bp = Blueprint("menu", __name__, url_prefix="/api/v1/menu")
 
 
 def _error_response(status, message, code=None):
-    return jsonify(error={"code": code or str(status), "message": message}), status
-
-
-def _http_error(error):
-    response = error.get_response()
-    response.set_data(current_app.json.dumps({"error": {
-        "code": error.name.lower().replace(" ", "_"), "message": error.description,
-    }}))
-    response.content_type = "application/json"
-    return response
-
-
-def _database_error(error):
-    current_app.logger.error("Menu/order database operation failed (errno=%s)", error.errno)
-    if isinstance(error, (mysql.connector.InterfaceError, mysql.connector.OperationalError)):
-        return _error_response(503, "The database is unavailable.", "database_unavailable")
-    return _error_response(500, "The database operation failed.", "database_error")
-
-
-menu_bp.register_error_handler(HTTPException, _http_error)
-menu_bp.register_error_handler(mysql.connector.Error, _database_error)
+    return error_response(code or "INVALID_REQUEST", message, status)
 
 
 @menu_bp.record_once
@@ -51,23 +37,33 @@ def _configure_jwt(state):
         manager.expired_token_loader(lambda header, payload: _error_response(401, "The access token has expired.", "unauthorized"))
 
 
-def _authenticated(view):
+def _token_required(view):
+    """Verify identity without opening a transaction before checkout."""
     @wraps(view)
     def wrapped(*args, **kwargs):
         if (request.headers.get("Authorization")
                 and current_app.config.get("JWT_ALGORITHM", "HS256").startswith("HS")
                 and not (current_app.config.get("JWT_SECRET_KEY") or current_app.config.get("SECRET_KEY"))):
-            abort(503, description="Configure JWT_SECRET_KEY before using authenticated routes.")
+            raise APIError("AUTH_NOT_CONFIGURED", "Configure JWT_SECRET_KEY before using authenticated routes.", 503)
         verify_jwt_in_request()
         identity = get_jwt_identity()
         if (not isinstance(identity, str) or not identity.isascii() or not identity.isdecimal()
                 or len(identity) > 10 or not 0 < int(identity) <= 2147483647):
-            abort(401, description="The token must identify a user.")
+            raise APIError("INVALID_USER", "The token must identify a user.", 401)
+        g.user_id = int(identity)
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def _authenticated(view):
+    @wraps(view)
+    @_token_required
+    def wrapped(*args, **kwargs):
         with get_db().cursor(dictionary=True) as cursor:
-            cursor.execute("SELECT id, role FROM users WHERE id = %s", (int(identity),))
+            cursor.execute("SELECT id, role FROM users WHERE id = %s", (g.user_id,))
             g.current_user = cursor.fetchone()
         if g.current_user is None:
-            abort(401, description="The account no longer exists.")
+            raise APIError("INVALID_USER", "The account no longer exists.", 401)
         return view(*args, **kwargs)
     return wrapped
 
@@ -99,21 +95,22 @@ def _transaction():
 def _json_body(allowed, required=()):
     body = request.get_json()
     if not isinstance(body, dict):
-        abort(400, description="The JSON body must be an object.")
+        abort(422, description="The JSON body must be an object.")
     _fields(body, allowed, required)
     return body
 
 
 def _fields(body, allowed, required=()):
     if set(body) - set(allowed):
-        abort(400, description="The request contains unsupported fields.")
+        abort(422, description="The request contains unsupported fields.")
     if set(required) - set(body):
-        abort(400, description="Required fields: " + ", ".join(sorted(required)))
+        abort(422, description="Required fields: " + ", ".join(sorted(required)))
 
 
 def _integer(value, name, maximum):
-    if type(value) is not int or not 1 <= value <= maximum:
-        abort(400, description=f"{name} must be an integer between 1 and {maximum}.")
+    validate_positive_integer(value, name)
+    if value > maximum:
+        raise APIError("VALUE_OUT_OF_RANGE", f"{name} must not exceed {maximum}.", 422, {"field": name})
     return value
 
 
@@ -122,7 +119,7 @@ def _pagination():
     for key, default, maximum in (("page", "1", 1000000), ("per_page", "20", 100)):
         value = request.args.get(key, default)
         if not value.isascii() or not value.isdecimal() or len(value) > 7:
-            abort(400, description=f"{key} must be a positive integer.")
+            abort(422, description=f"{key} must be a positive integer.")
         result.append(_integer(int(value), key, maximum))
     return tuple(result)
 
@@ -150,19 +147,19 @@ def _page_response(rows, total, page, per_page):
 def _menu_values(body, creating=False):
     _fields(body, {"name", "description", "price", "is_available"}, {"name", "price"} if creating else ())
     if not body:
-        abort(400, description="At least one field is required.")
+        abort(422, description="At least one field is required.")
     values = dict(body)
     if "name" in values:
         name = values["name"]
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
-            abort(400, description="name must contain 1-100 characters.")
+            abort(422, description="name must contain 1-100 characters.")
         values["name"] = name.strip()
     if "description" in values:
         description = values["description"]
         if description is not None and (not isinstance(description, str) or len(description) > 255):
-            abort(400, description="description must be text of at most 255 characters, or null.")
+            abort(422, description="description must be text of at most 255 characters, or null.")
     if "is_available" in values and type(values["is_available"]) is not bool:
-        abort(400, description="is_available must be a boolean.")
+        abort(422, description="is_available must be a boolean.")
     if "price" in values:
         try:
             raw = values["price"]
@@ -171,9 +168,9 @@ def _menu_values(body, creating=False):
             price = Decimal(str(raw))
             if not price.is_finite() or not 0 <= price <= Decimal("9999.99") or price != price.quantize(Decimal("0.01")):
                 raise ValueError
-            values["price"] = price.quantize(Decimal("0.01"))
+            values["price"] = to_money(price)
         except (ValueError, InvalidOperation):
-            abort(400, description="price must be 0-9999.99 with at most two decimal places.")
+            abort(422, description="price must be 0-9999.99 with at most two decimal places.")
     return values
 
 
@@ -192,7 +189,7 @@ def list_menu():
     page, per_page = _pagination()
     available = request.args.get("available", "true")
     if available not in {"true", "false", "all"}:
-        abort(400, description="available must be true, false, or all.")
+        abort(422, description="available must be true, false, or all.")
     clauses, params = [], []
     if available != "all":
         clauses.append("is_available = %s")
@@ -200,7 +197,7 @@ def list_menu():
     if "q" in request.args:
         query = request.args["q"].strip()
         if not query or len(query) > 100:
-            abort(400, description="q must contain 1-100 characters.")
+            abort(422, description="q must contain 1-100 characters.")
         clauses.append("name LIKE %s")
         params.append("%" + query + "%")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
@@ -214,10 +211,11 @@ def list_menu():
 
 @menu_bp.get("/options")
 def list_options():
+    # Read-only customization browsing; teammate's customization routes stay unchanged.
     page, per_page = _pagination()
     kind = request.args.get("type")
     if kind is not None and kind not in {"size", "sweetness", "ice", "topping"}:
-        abort(400, description="type must be size, sweetness, ice, or topping.")
+        abort(422, description="type must be size, sweetness, ice, or topping.")
     where = " WHERE is_available = TRUE" + (" AND type = %s" if kind else "")
     params = (kind,) if kind else ()
     with get_db().cursor(dictionary=True) as cursor:
@@ -294,3 +292,4 @@ def seed_molly():
             "ON DUPLICATE KEY UPDATE name = menu_items.name", drinks,
         )
     click.echo("Molly Tea-inspired sample drinks added. Existing menu records preserved.")
+
